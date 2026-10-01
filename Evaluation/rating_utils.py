@@ -72,26 +72,45 @@ def compute_rating(close, sma20, sma50, rsi, bbl, bbu, adx):
     return round(val * 2) / 2
 
 
+def _true_range(df):
+    """Per-bar True Range from High/Low/Close — the shared core of atr_pct/atr_pct_series."""
+    high, low, close = df["High"], df["Low"], df["Close"]
+    prev_close = close.shift(1)
+    return pd.concat([high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1).max(axis=1)
+
+
 def atr_pct(df, period=ATR_PERIOD):
     """
     Average True Range as a % of the latest close — the volatility measure used
     to scale exit targets. Computed on-demand from the High/Low/Close columns
     already stored in the indicator CSV, no separate ATR column needed.
     """
-    df = df.tail(period * 3)
-    high, low, close = df["High"], df["Low"], df["Close"]
-    prev_close = close.shift(1)
-    tr = pd.concat([high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1).max(axis=1)
-    tr = tr.dropna()
+    tail = df.tail(period * 3)
+    tr = _true_range(tail).dropna()
     if len(tr) < period:
         return None
 
-    last_close = _last_valid(close)
+    last_close = _last_valid(tail["Close"])
     atr = tr.tail(period).mean()
     if last_close is None or not last_close or pd.isna(atr):
         return None
 
     return float(atr / last_close * 100)
+
+
+def atr_pct_series(df, period=ATR_PERIOD):
+    """
+    ATR14% for every row of df at once (vectorized) — the same formula as atr_pct,
+    for callers (the backtester) that need a point-in-time volatility read for
+    every historical day rather than just the latest one. Calling atr_pct() in a
+    per-row loop would re-scan a tail window on every call and be needlessly slow
+    across a ticker's full history; this shares the same _true_range core so
+    there's no risk of the two formulas drifting apart.
+    """
+    tr = _true_range(df)
+    atr = tr.rolling(period).mean()
+    pct = atr / df["Close"] * 100
+    return [None if pd.isna(v) else float(v) for v in pct]
 
 
 def compute_targets(rating, atr):
@@ -134,7 +153,7 @@ def compute_short_targets(rating, atr):
 
 def tier(value):
     """Maps a 0-10 rating to a discrete signal tier."""
-    if value >= 7.5:
+    if value >= 8.0:
         return "STRONG BUY"
     if value >= 6:
         return "BUY"
@@ -145,7 +164,7 @@ def tier(value):
     return "STRONG SELL"
 
 
-def _build_rating(ticker, close, sma20, sma50, rsi, bbl, bbu, adx, atr):
+def build_rating(ticker, close, sma20, sma50, rsi, bbl, bbu, adx, atr):
     value = compute_rating(close, sma20, sma50, rsi, bbl, bbu, adx)
     pct_b = (close - bbl) / (bbu - bbl) if (bbl is not None and bbu is not None and bbu > bbl) else None
 
@@ -189,7 +208,7 @@ def rating_for_ticker(ticker, base_dir):
     adx   = _last_valid(df["ADX14"])
     atr   = atr_pct(df)
 
-    return _build_rating(ticker, close, sma20, sma50, rsi, bbl, bbu, adx, atr)
+    return build_rating(ticker, close, sma20, sma50, rsi, bbl, bbu, adx, atr)
 
 
 def rating_for_ticker_live(ticker, base_dir):
@@ -206,7 +225,7 @@ def rating_for_ticker_live(ticker, base_dir):
         return None
 
     atr = atr_pct(live["frame"])
-    return _build_rating(
+    return build_rating(
         ticker, live["close"], live["sma20"], live["sma50"], live["rsi14"],
         live["bbl"], live["bbu"], live["adx14"], atr,
     )

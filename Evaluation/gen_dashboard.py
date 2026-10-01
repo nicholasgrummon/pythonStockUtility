@@ -302,7 +302,7 @@ function targets(val, atr){
   return {upside: Math.round(upside*10)/10, downside: Math.round(downside*10)/10};
 }
 function sigInfo(v){
-  if (v >= 7.5) return {cls:'sb', lbl:'STRONG BUY'};
+  if (v >= 8.0) return {cls:'sb', lbl:'STRONG BUY'};
   if (v >= 6)   return {cls:'b',  lbl:'BUY'};
   if (v > 4)    return {cls:'h',  lbl:'HOLD'};
   if (v >= 2.5) return {cls:'s',  lbl:'SELL'};

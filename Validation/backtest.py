@@ -2,13 +2,25 @@
 """
 PSU strategy backtester.
 
-Reads Evaluation/Indicators/*.csv, simulates the buy/sell logic on historical
-data, and writes:
+Reads Evaluation/Indicators/*.csv, replays the exact rating/tier/target logic
+that drives the live Discord notifications (via Evaluation.rating_utils —
+no reimplementation of the formula here, so this tests the actual notification
+logic rather than an approximation of it), and writes:
   Validation/results/summary.csv   — tabular results for every period × ticker
   Validation/results/report.html   — interactive HTML report with equity curves
 
+Strategy: enter long on a STRONG BUY tier transition (the same transition
+Notifications.discord_utils.check_rating_alerts alerts on), exit when price
+touches the target or (if enabled) stop locked in at entry, or after
+MAX_HOLD_DAYS trading days unresolved — never on a later signal change, since
+a live position's exit levels don't move once you're actually holding it.
+Optional short-selling (off by default) mirrors this for STRONG SELL
+transitions using compute_short_targets.
+
 Usage:
-  python Validation/backtest.py
+  python Validation/backtest.py            # long-only, stop on (default)
+  python Validation/backtest.py --shorts   # also take STRONG SELL shorts
+  python Validation/backtest.py --no-stop  # exit via target/max-hold only
 
 Edit TEST_PERIODS below to add or remove date ranges. Re-run any time to refresh
 results against the latest indicator CSVs.
@@ -17,8 +29,6 @@ results against the latest indicator CSVs.
 import sys
 import json
 import logging
-import math
-import numpy as np
 import pandas as pd
 from pathlib import Path
 from datetime import datetime
@@ -26,6 +36,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+import Evaluation.rating_utils as rating_utils
 
 logging.basicConfig(
     level=logging.INFO,
@@ -39,9 +50,17 @@ OUT_DIR  = Path(__file__).parent / "results"
 
 # ── Configuration ──────────────────────────────────────────────────────────────
 INITIAL_BALANCE = 100.0
-ADX_THRESHOLD   = 20
-SMA_LOOKBACK    = 100   # rolling window for fibonacci swing (matches main.py)
 EQUITY_MAX_PTS  = 600   # sub-sample equity curves for the HTML chart
+
+# Force-exit a position after this many trading days if neither the target nor
+# the stop has resolved it yet. Without this, removing the stop entirely (an
+# experiment run outside this file) showed a 99%+ win rate driven almost
+# entirely by a handful of positions that took *years* to eventually hit target
+# (worst case: 7,317 days, ~20 years) — real capital sitting locked up
+# indefinitely with no guarantee of ever recovering, just surviving in this
+# specific historical sample. Median hold with no cap was ~16-17 trading days,
+# so 20 catches the typical trade intact while bounding that tail risk.
+MAX_HOLD_DAYS = 20
 
 # (label, start_date_str_or_None, end_date_str_or_None)
 # None start → ticker's earliest available data
@@ -56,94 +75,61 @@ TEST_PERIODS = [
 ]
 
 
-# ── Signal computation ─────────────────────────────────────────────────────────
-
-def compute_signals(df: pd.DataFrame) -> list:
-    """
-    Compute Buy/Sell/Hold for each row of an indicator DataFrame.
-    Mirrors evaluate_signal() logic using the pre-computed indicator columns.
-
-    Voting: SMA/LMA-fibonacci + RSI + Bollinger Band, majority rule.
-    Gate: suppress directional signal when ADX < ADX_THRESHOLD (no trend).
-    """
-    close = df["Close"].to_numpy(dtype=float)
-    sma20 = df["SMA20"].to_numpy(dtype=float)
-    sma50 = df["SMA50"].to_numpy(dtype=float)
-    rsi14 = df["RSI14"].to_numpy(dtype=float)
-    bb_lo = df["BB_Lower"].to_numpy(dtype=float)
-    bb_hi = df["BB_Upper"].to_numpy(dtype=float)
-    adx14 = df["ADX14"].to_numpy(dtype=float)
-
-    # Rolling max/min for the fibonacci support threshold (swing * 0.786)
-    roll_max = pd.Series(close).rolling(SMA_LOOKBACK, min_periods=50).max().to_numpy()
-    roll_min = pd.Series(close).rolling(SMA_LOOKBACK, min_periods=50).min().to_numpy()
-    swing    = roll_max - roll_min
-    support  = swing * 0.786
-
-    signals = []
-    for i in range(len(df)):
-        if np.isnan(adx14[i]):
-            signals.append("Hold")
-            continue
-
-        votes = []
-
-        # SMA/LMA fibonacci crossover vote
-        if not (np.isnan(sma20[i]) or np.isnan(sma50[i]) or np.isnan(swing[i])):
-            diff = sma20[i] - sma50[i]
-            if diff < -support[i]:
-                votes.append("Buy")
-            elif diff > support[i]:
-                votes.append("Sell")
-
-        # RSI vote
-        if not np.isnan(rsi14[i]):
-            if rsi14[i] < 30:
-                votes.append("Buy")
-            elif rsi14[i] > 70:
-                votes.append("Sell")
-
-        # Bollinger Band vote
-        if not (np.isnan(bb_lo[i]) or np.isnan(bb_hi[i])):
-            if close[i] < bb_lo[i]:
-                votes.append("Buy")
-            elif close[i] > bb_hi[i]:
-                votes.append("Sell")
-
-        if not votes:
-            signals.append("Hold")
-            continue
-
-        # ADX gate: suppress signal when market is not trending
-        if adx14[i] < ADX_THRESHOLD:
-            signals.append("Hold")
-            continue
-
-        buy_v  = votes.count("Buy")
-        sell_v = votes.count("Sell")
-        if buy_v > sell_v:
-            signals.append("Buy")
-        elif sell_v > buy_v:
-            signals.append("Sell")
-        else:
-            signals.append("Hold")
-
-    return signals
-
+# ── Rating/target computation ───────────────────────────────────────────────────
 
 def load_ticker(ticker: str) -> Optional[pd.DataFrame]:
     """
-    Load indicator CSV and compute signals.
-    Returns DataFrame with columns: Date (YYYY-MM-DD), Close, RSI14, Signal.
+    Load the indicator CSV and compute, for every historical day, the exact
+    rating/tier/target values Evaluation.rating_utils.build_rating would have
+    produced that day — the same function rating_for_ticker (and therefore the
+    live Discord alerts) calls — so the backtest exercises the real notification
+    logic instead of a parallel reimplementation of it.
     """
     path = IND_DIR / f"{ticker}_indicators.csv"
     if not path.exists():
         return None
     df = pd.read_csv(str(path))
-    df["Date"]   = pd.to_datetime(df["Datetime"], utc=True).dt.date.astype(str)
-    df["Signal"] = compute_signals(df)
-    df = df[["Date", "Close", "RSI14", "Signal"]].dropna(subset=["Close"])
-    return df.reset_index(drop=True)
+    df["Date"] = pd.to_datetime(df["Datetime"], utc=True).dt.date.astype(str)
+    df = df.dropna(subset=["Close"]).reset_index(drop=True)
+    if df.empty:
+        return None
+
+    # Vectorized once per ticker (fast); everything else below is the same
+    # pure per-row rating/target logic the live bot uses, just replayed here.
+    atr_series = rating_utils.atr_pct_series(df)
+
+    tiers, ratings = [], []
+    up_pcts, down_pcts = [], []
+    short_profit_pcts, short_stop_pcts = [], []
+    for i in range(len(df)):
+        row = df.iloc[i]
+        r = rating_utils.build_rating(
+            ticker,
+            close=float(row["Close"]),
+            sma20=_none_if_nan(row["SMA20"]), sma50=_none_if_nan(row["SMA50"]),
+            rsi=_none_if_nan(row["RSI14"]),
+            bbl=_none_if_nan(row["BB_Lower"]), bbu=_none_if_nan(row["BB_Upper"]),
+            adx=_none_if_nan(row["ADX14"]),
+            atr=atr_series[i],
+        )
+        ratings.append(r["rating"])
+        tiers.append(r["tier"])
+        up_pcts.append(r["upside_pct"])
+        down_pcts.append(r["downside_pct"])
+        short_profit_pcts.append(r["short_profit_pct"])
+        short_stop_pcts.append(r["short_stop_pct"])
+
+    df["Rating"], df["Tier"] = ratings, tiers
+    df["UpsidePct"], df["DownsidePct"] = up_pcts, down_pcts
+    df["ShortProfitPct"], df["ShortStopPct"] = short_profit_pcts, short_stop_pcts
+
+    keep = ["Date", "Close", "High", "Low", "RSI14", "Rating", "Tier",
+            "UpsidePct", "DownsidePct", "ShortProfitPct", "ShortStopPct"]
+    return df[keep].reset_index(drop=True)
+
+
+def _none_if_nan(v):
+    return None if pd.isna(v) else float(v)
 
 
 # ── Result dataclass ───────────────────────────────────────────────────────────
@@ -151,11 +137,12 @@ def load_ticker(ticker: str) -> Optional[pd.DataFrame]:
 @dataclass
 class Trade:
     date:   str
-    action: str     # "Buy" | "Sell" | "Sell (EOD)"
+    action: str     # "Buy" | "Sell" | "Sell (EOD)" | "Short" | "Cover" | "Cover (EOD)"
     ticker: str
     price:  float
     shares: float
     value:  float   # portfolio value after trade
+    reason: str = ""  # "strong_buy" | "strong_sell" | "target" | "stop" | "max_hold" | "eod"
 
 @dataclass
 class Result:
@@ -183,16 +170,24 @@ class Result:
 
     @property
     def n_trades(self) -> int:
-        return sum(1 for t in self.trades if t.action == "Buy")
+        return sum(1 for t in self.trades if t.action in ("Buy", "Short"))
 
     @property
     def win_rate(self) -> Optional[float]:
-        buys  = [t for t in self.trades if t.action == "Buy"]
-        sells = [t for t in self.trades if t.action.startswith("Sell")]
-        pairs = list(zip(buys, sells))
+        """
+        Pairs each entry (Buy/Short) with the close that follows it — entries and
+        closes strictly alternate since only one position is ever open at a time —
+        and checks profitability in the right direction for that position type.
+        """
+        opens  = [t for t in self.trades if t.action in ("Buy", "Short")]
+        closes = [t for t in self.trades if t.action.startswith(("Sell", "Cover"))]
+        pairs = list(zip(opens, closes))
         if not pairs:
             return None
-        wins = sum(1 for b, s in pairs if s.price > b.price)
+        wins = sum(
+            1 for o, c in pairs
+            if (c.price > o.price if o.action == "Buy" else c.price < o.price)
+        )
         return 100.0 * wins / len(pairs)
 
     @property
@@ -225,14 +220,40 @@ class Result:
 # ── Single-ticker backtest ─────────────────────────────────────────────────────
 
 def run_single(
-    ticker:     str,
-    df:         pd.DataFrame,
-    period:     str,
-    start_date: Optional[str],
-    end_date:   Optional[str],
-    start_bal:  float = INITIAL_BALANCE,
+    ticker:        str,
+    df:            pd.DataFrame,
+    period:        str,
+    start_date:    Optional[str],
+    end_date:      Optional[str],
+    start_bal:     float = INITIAL_BALANCE,
+    enable_shorts: bool = False,
+    max_hold_days: int = MAX_HOLD_DAYS,
+    use_stop:      bool = True,
 ) -> Optional[Result]:
+    """
+    Enters long on a STRONG BUY tier transition — the same transition
+    Notifications.discord_utils.check_rating_alerts alerts on — sized with the
+    full balance, with target/stop locked in at that day's close using the
+    same UpsidePct/DownsidePct that alert's message would have shown. Holds
+    until a later day's High/Low touches the target or (if use_stop) the stop
+    (same-day ties resolve to the stop, the conservative assumption) or
+    max_hold_days trading days pass unresolved (force-exit at that day's
+    close) — never on a later signal change, since a live position's exit
+    levels don't move once you're holding it. The hold cap exists because
+    removing the stop without it let a handful of positions ride for years
+    waiting to eventually hit target (see MAX_HOLD_DAYS above); the cap takes
+    priority only when neither price level was touched that day.
 
+    If use_stop is False, the stop is never checked — the position rides for
+    target or the max_hold_days cap only. Stop is on by default, matching the
+    live notification's actual exit behavior; this exists to isolate how much
+    of the strategy's loss rate comes specifically from the stop.
+
+    If enable_shorts, a STRONG SELL transition opens a short the same way,
+    using ShortProfitPct/ShortStopPct (compute_short_targets) — mirrors
+    check_short_alerts, off by default since shorting isn't part of the
+    standard notification flow.
+    """
     sub = df.copy()
     if start_date:
         sub = sub[sub["Date"] >= start_date]
@@ -243,40 +264,96 @@ def run_single(
     if len(sub) < 2:
         return None
 
-    balance   = start_bal
-    shares    = 0.0
-    in_market = False
-    equity    = []
-    trades    = []
+    balance     = start_bal
+    shares      = 0.0
+    position    = None   # None | "long" | "short"
+    entry_price = target_price = stop_price = None
+    hold_days   = 0
+    prev_tier   = None
+    equity, trades = [], []
 
     for _, row in sub.iterrows():
-        price  = float(row["Close"])
-        signal = row["Signal"]
-        d      = row["Date"]
+        d = row["Date"]
+        close, high, low, tier = float(row["Close"]), float(row["High"]), float(row["Low"]), row["Tier"]
 
-        if not in_market and signal == "Buy":
-            shares    = balance / price
-            balance   = 0.0
-            in_market = True
-            trades.append(Trade(d, "Buy", ticker,
-                                round(price, 4), round(shares, 6), round(shares * price, 4)))
+        if position is not None:
+            hold_days += 1
 
-        elif in_market and signal == "Sell":
-            balance = shares * price
-            trades.append(Trade(d, "Sell", ticker,
-                                round(price, 4), round(shares, 6), round(balance, 4)))
-            shares    = 0.0
-            in_market = False
+        # --- Manage an open position against today's High/Low, then time cap ---
+        if position == "long":
+            hit_stop = use_stop and low <= stop_price
+            hit_target = high >= target_price
+            if hit_stop or hit_target or hold_days >= max_hold_days:
+                if hit_stop:
+                    exit_price, reason = stop_price, "stop"
+                elif hit_target:
+                    exit_price, reason = target_price, "target"
+                else:
+                    exit_price, reason = close, "max_hold"
+                balance = shares * exit_price
+                trades.append(Trade(d, "Sell", ticker, round(exit_price, 4),
+                                    round(shares, 6), round(balance, 4), reason))
+                shares, position = 0.0, None
 
-        equity.append((d, round(balance + shares * price, 4)))
+        elif position == "short":
+            hit_stop = use_stop and high >= stop_price
+            hit_target = low <= target_price
+            if hit_stop or hit_target or hold_days >= max_hold_days:
+                if hit_stop:
+                    exit_price, reason = stop_price, "stop"
+                elif hit_target:
+                    exit_price, reason = target_price, "target"
+                else:
+                    exit_price, reason = close, "max_hold"
+                balance = balance + shares * (entry_price - exit_price)
+                trades.append(Trade(d, "Cover", ticker, round(exit_price, 4),
+                                    round(shares, 6), round(balance, 4), reason))
+                shares, position = 0.0, None
 
-    # Liquidate any open position at the last close
+        # --- Look for a fresh entry (only once flat) ---
+        if position is None:
+            if tier == "STRONG BUY" and prev_tier != "STRONG BUY" and pd.notna(row["UpsidePct"]):
+                shares = balance / close
+                balance = 0.0
+                entry_price = close
+                target_price = close * (1 + row["UpsidePct"] / 100)
+                stop_price = close * (1 - row["DownsidePct"] / 100)
+                position, hold_days = "long", 0
+                trades.append(Trade(d, "Buy", ticker, round(close, 4),
+                                    round(shares, 6), round(balance + shares * close, 4), "strong_buy"))
+            elif (enable_shorts and tier == "STRONG SELL" and prev_tier != "STRONG SELL"
+                    and pd.notna(row["ShortProfitPct"])):
+                shares = balance / close
+                entry_price = close
+                target_price = close * (1 - row["ShortProfitPct"] / 100)
+                stop_price = close * (1 + row["ShortStopPct"] / 100)
+                position, hold_days = "short", 0
+                trades.append(Trade(d, "Short", ticker, round(close, 4),
+                                    round(shares, 6), round(balance, 4), "strong_sell"))
+
+        prev_tier = tier
+
+        # --- Equity snapshot (mark-to-market) ---
+        if position == "long":
+            val = shares * close
+        elif position == "short":
+            val = balance + shares * (entry_price - close)
+        else:
+            val = balance
+        equity.append((d, round(val, 4)))
+
+    # Force-close any open position at the last available price
     last = sub.iloc[-1]
     last_price = float(last["Close"])
-    end_bal = balance + shares * last_price
-    if in_market:
-        trades.append(Trade(last["Date"], "Sell (EOD)", ticker,
-                            round(last_price, 4), round(shares, 6), round(end_bal, 4)))
+    if position == "long":
+        balance = shares * last_price
+        trades.append(Trade(last["Date"], "Sell (EOD)", ticker, round(last_price, 4),
+                            round(shares, 6), round(balance, 4), "eod"))
+    elif position == "short":
+        balance = balance + shares * (entry_price - last_price)
+        trades.append(Trade(last["Date"], "Cover (EOD)", ticker, round(last_price, 4),
+                            round(shares, 6), round(balance, 4), "eod"))
+    end_bal = balance
 
     first_close = float(sub.iloc[0]["Close"])
     bh_end_bal  = start_bal * (last_price / first_close) if first_close else start_bal
@@ -291,23 +368,45 @@ def run_single(
 
 # ── Multi-ticker backtest ──────────────────────────────────────────────────────
 
+def _pick_best_candidate(candidates, minimize_rating=False):
+    """
+    Tie-break among same-day entry candidates: most extreme rating first
+    (highest for a fresh STRONG BUY, lowest for a fresh STRONG SELL short),
+    then RSI in that same direction — mirrors the original "lowest RSI wins"
+    spec for longs, extended symmetrically to shorts.
+    """
+    def key(item):
+        _, row = item
+        rsi = float(row["RSI14"]) if pd.notna(row["RSI14"]) else (0.0 if minimize_rating else 100.0)
+        return (row["Rating"], -rsi) if minimize_rating else (-row["Rating"], rsi)
+    return min(candidates, key=key)
+
+
 def run_multi(
-    ticker_dfs: dict,
-    period:     str,
-    start_date: Optional[str],
-    end_date:   Optional[str],
-    start_bal:  float = INITIAL_BALANCE,
+    ticker_dfs:    dict,
+    period:        str,
+    start_date:    Optional[str],
+    end_date:      Optional[str],
+    start_bal:     float = INITIAL_BALANCE,
+    enable_shorts: bool = False,
+    max_hold_days: int = MAX_HOLD_DAYS,
+    use_stop:      bool = True,
 ) -> Optional[Result]:
     """
-    All-in sequential strategy across all tickers.
+    Single portfolio, one position at a time across the whole watchlist —
+    same entry/exit rules as run_single, just applied to whichever ticker has
+    the freshest signal on a given day.
 
-    Rules (per user spec):
-    - In cash: buy the ticker with the lowest RSI that signals Buy today.
-    - Holding ticker T: stay until T signals Sell. Ignore other tickers' buy signals.
+    Rules:
+    - In cash: open the position with the freshest STRONG BUY tier transition
+      today (or, if enable_shorts, STRONG SELL). Tie-break: highest/lowest
+      rating, then RSI in the same direction.
+    - Holding a position: ignore every other ticker's signals until this
+      position's own locked target or (if use_stop) stop is hit, max_hold_days
+      trading days pass unresolved (force-exit at that day's close — see
+      MAX_HOLD_DAYS), or the period ends.
     - Execute at same-day close price.
-    - Tie-break multiple simultaneous Buy signals: pick the one with the lowest RSI.
     """
-    # Slice each DataFrame to the requested period
     subs: dict = {}
     for t, df in ticker_dfs.items():
         sub = df.copy()
@@ -326,71 +425,117 @@ def run_multi(
         return None
 
     balance     = start_bal
-    held_ticker = None
-    held_shares = 0.0
-    equity      = []
-    trades      = []
-
-    # Pre-build lookup tables; track last known price for forward-fill
+    shares      = 0.0
+    position    = None   # None | "long" | "short"
+    held_ticker = entry_price = target_price = stop_price = None
+    hold_days   = 0
+    prev_tier: dict = {}
     last_known_price: dict = {}
-    close_lut:  dict = {t: {} for t in subs}
-    signal_lut: dict = {t: {} for t in subs}
-    rsi_lut:    dict = {t: {} for t in subs}
-
-    for t, sub in subs.items():
-        for d, row in sub.iterrows():
-            close_lut[t][d]  = float(row["Close"])
-            signal_lut[t][d] = row["Signal"]
-            rsi = row["RSI14"]
-            rsi_lut[t][d]    = float(rsi) if not (isinstance(rsi, float) and math.isnan(rsi)) else 100.0
+    equity, trades = [], []
 
     for d in all_dates:
-        # Update forward-fill prices
-        for t in subs:
-            if d in close_lut[t]:
-                last_known_price[t] = close_lut[t][d]
+        for t, sub in subs.items():
+            if d in sub.index:
+                last_known_price[t] = float(sub.loc[d, "Close"])
 
-        # --- Sell check ---
-        if held_ticker is not None:
-            signal = signal_lut[held_ticker].get(d, "Hold")
-            price  = last_known_price.get(held_ticker)
-            if price and signal == "Sell":
-                balance = held_shares * price
-                trades.append(Trade(d, "Sell", held_ticker,
-                                    round(price, 4), round(held_shares, 6), round(balance, 4)))
-                held_ticker = None
-                held_shares = 0.0
+        # --- Manage the open position, then time cap ---
+        if position is not None and d in subs[held_ticker].index:
+            row = subs[held_ticker].loc[d]
+            close, high, low = float(row["Close"]), float(row["High"]), float(row["Low"])
+            hold_days += 1
+            if position == "long":
+                hit_stop = use_stop and low <= stop_price
+                hit_target = high >= target_price
+                if hit_stop or hit_target or hold_days >= max_hold_days:
+                    if hit_stop:
+                        exit_price, reason = stop_price, "stop"
+                    elif hit_target:
+                        exit_price, reason = target_price, "target"
+                    else:
+                        exit_price, reason = close, "max_hold"
+                    balance = shares * exit_price
+                    trades.append(Trade(d, "Sell", held_ticker, round(exit_price, 4),
+                                        round(shares, 6), round(balance, 4), reason))
+                    position = held_ticker = entry_price = target_price = stop_price = None
+                    shares = 0.0
+            elif position == "short":
+                hit_stop = use_stop and high >= stop_price
+                hit_target = low <= target_price
+                if hit_stop or hit_target or hold_days >= max_hold_days:
+                    if hit_stop:
+                        exit_price, reason = stop_price, "stop"
+                    elif hit_target:
+                        exit_price, reason = target_price, "target"
+                    else:
+                        exit_price, reason = close, "max_hold"
+                    balance = balance + shares * (entry_price - exit_price)
+                    trades.append(Trade(d, "Cover", held_ticker, round(exit_price, 4),
+                                        round(shares, 6), round(balance, 4), reason))
+                    position = held_ticker = entry_price = target_price = stop_price = None
+                    shares = 0.0
 
-        # --- Buy check ---
-        if held_ticker is None:
-            candidates = [
-                (t, rsi_lut[t].get(d, 100.0), last_known_price[t])
-                for t in subs
-                if signal_lut[t].get(d) == "Buy" and t in last_known_price
-            ]
-            if candidates:
-                best_t, _, best_price = min(candidates, key=lambda x: x[1])
-                held_shares = balance / best_price
-                balance     = 0.0
-                held_ticker = best_t
-                trades.append(Trade(d, "Buy", best_t,
-                                    round(best_price, 4), round(held_shares, 6),
-                                    round(held_shares * best_price, 4)))
+        # --- Look for a fresh entry among every ticker with data today ---
+        if position is None:
+            long_candidates, short_candidates = [], []
+            for t, sub in subs.items():
+                if d not in sub.index:
+                    continue
+                row = sub.loc[d]
+                pt = prev_tier.get(t)
+                if row["Tier"] == "STRONG BUY" and pt != "STRONG BUY" and pd.notna(row["UpsidePct"]):
+                    long_candidates.append((t, row))
+                elif (enable_shorts and row["Tier"] == "STRONG SELL" and pt != "STRONG SELL"
+                        and pd.notna(row["ShortProfitPct"])):
+                    short_candidates.append((t, row))
 
-        # --- Equity snapshot ---
-        if held_ticker and held_ticker in last_known_price:
-            val = balance + held_shares * last_known_price[held_ticker]
+            if long_candidates:
+                t, row = _pick_best_candidate(long_candidates)
+                close = float(row["Close"])
+                shares = balance / close
+                balance = 0.0
+                entry_price = close
+                target_price = close * (1 + row["UpsidePct"] / 100)
+                stop_price = close * (1 - row["DownsidePct"] / 100)
+                position, held_ticker, hold_days = "long", t, 0
+                trades.append(Trade(d, "Buy", t, round(close, 4), round(shares, 6),
+                                    round(shares * close, 4), "strong_buy"))
+            elif short_candidates:
+                t, row = _pick_best_candidate(short_candidates, minimize_rating=True)
+                close = float(row["Close"])
+                shares = balance / close
+                entry_price = close
+                target_price = close * (1 - row["ShortProfitPct"] / 100)
+                stop_price = close * (1 + row["ShortStopPct"] / 100)
+                position, held_ticker, hold_days = "short", t, 0
+                trades.append(Trade(d, "Short", t, round(close, 4), round(shares, 6),
+                                    round(balance, 4), "strong_sell"))
+
+        # --- Track each ticker's tier for tomorrow's transition check ---
+        for t, sub in subs.items():
+            if d in sub.index:
+                prev_tier[t] = sub.loc[d, "Tier"]
+
+        # --- Equity snapshot (mark-to-market) ---
+        if position == "long":
+            val = shares * last_known_price.get(held_ticker, entry_price)
+        elif position == "short":
+            val = balance + shares * (entry_price - last_known_price.get(held_ticker, entry_price))
         else:
             val = balance
         equity.append((d, round(val, 4)))
 
-    # Liquidate at end
+    # Force-close any open position at the last available price
+    if position == "long":
+        last_price = last_known_price[held_ticker]
+        balance = shares * last_price
+        trades.append(Trade(all_dates[-1], "Sell (EOD)", held_ticker, round(last_price, 4),
+                            round(shares, 6), round(balance, 4), "eod"))
+    elif position == "short":
+        last_price = last_known_price[held_ticker]
+        balance = balance + shares * (entry_price - last_price)
+        trades.append(Trade(all_dates[-1], "Cover (EOD)", held_ticker, round(last_price, 4),
+                            round(shares, 6), round(balance, 4), "eod"))
     end_bal = balance
-    if held_ticker and held_ticker in last_known_price:
-        end_bal = held_shares * last_known_price[held_ticker]
-        trades.append(Trade(all_dates[-1], "Sell (EOD)", held_ticker,
-                            round(last_known_price[held_ticker], 4),
-                            round(held_shares, 6), round(end_bal, 4)))
 
     # B&H reference: QQQ if available, else the first ticker alphabetically
     ref = "QQQ" if "QQQ" in subs else sorted(subs.keys())[0]
@@ -437,8 +582,8 @@ def _r2d(r: Result) -> dict:
         "ann_ret":  round(ar, 2) if ar is not None else None,
         "equity":   _subsample(r.equity),
         "trades":   [
-            [t.date, t.action, t.ticker, round(t.price, 2), round(t.shares, 4), round(t.value, 2)]
-            for t in r.trades if not t.action.startswith("Sell (EOD)")
+            [t.date, t.action, t.ticker, round(t.price, 2), round(t.shares, 4), round(t.value, 2), t.reason]
+            for t in r.trades if not t.action.endswith("(EOD)")
         ],
     }
 
@@ -571,7 +716,8 @@ function bhColor(){ return isDark()?BH_COLOR_DARK:BH_COLOR_LIGHT }
 
 // ── Init ─────────────────────────────────────────────────────────────────────
 document.getElementById('meta-line').textContent =
-  `Generated ${R.meta.generated} · Initial $${R.meta.initial_balance} · ADX gate ${R.meta.adx_threshold}`;
+  `Generated ${R.meta.generated} · Initial $${R.meta.initial_balance} · Shorts ${R.meta.shorts_enabled ? 'ON' : 'OFF'} · ` +
+  `Stop ${R.meta.stop_enabled ? 'ON' : 'OFF'} · Max hold ${R.meta.max_hold_days}d`;
 
 const periods = R.periods;
 const tickers_all = [...R.tickers, 'MULTI'];  // signal tickers + multi
@@ -692,10 +838,12 @@ function buildPeriodHTML(p) {
     const d = pd[t];
     if (!d || !d.trades.length) return;
     d.trades.forEach(tr => {
-      const cls = tr[1] === 'Buy' ? 'pos' : 'neg';
+      const reason = tr[6] || '';
+      const cls = reason === 'target' ? 'pos' : reason === 'stop' ? 'neg' : '';
       tradeRows += `<tr>
-        <td>${tr[0]}</td><td class="${cls}">${tr[1]}</td><td>${tr[2]}</td>
+        <td>${tr[0]}</td><td>${tr[1]}</td><td>${tr[2]}</td>
         <td>$${tr[3].toFixed(2)}</td><td>${tr[4].toFixed(4)}</td><td>$${tr[5].toFixed(2)}</td>
+        <td class="${cls}">${reason}</td>
       </tr>`;
     });
   });
@@ -726,7 +874,7 @@ function buildPeriodHTML(p) {
       <div class="tbw">
         <table>
           <thead><tr><th style="text-align:left">Date</th><th>Action</th><th>Ticker</th>
-            <th>Price</th><th>Shares</th><th>Value</th></tr></thead>
+            <th>Price</th><th>Shares</th><th>Value</th><th>Reason</th></tr></thead>
           <tbody>${tradeRows}</tbody>
         </table>
       </div>
@@ -977,7 +1125,8 @@ def _build_bh_equity(ticker_df: pd.DataFrame, period_data: dict, start_bal: floa
 
 
 def generate_html_report(all_results: list, tickers: list, out_path: Path,
-                         initial_balance: float = INITIAL_BALANCE):
+                         initial_balance: float = INITIAL_BALANCE,
+                         enable_shorts: bool = False, use_stop: bool = True):
     # Build the JSON data structure
     period_labels = []
     data: dict = {}
@@ -997,10 +1146,11 @@ def generate_html_report(all_results: list, tickers: list, out_path: Path,
 
     payload = {
         "meta": {
-            "generated":     datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "generated":       datetime.now().strftime("%Y-%m-%d %H:%M"),
             "initial_balance": initial_balance,
-            "adx_threshold": ADX_THRESHOLD,
-            "sma_lookback":  SMA_LOOKBACK,
+            "shorts_enabled":  enable_shorts,
+            "stop_enabled":    use_stop,
+            "max_hold_days":   MAX_HOLD_DAYS,
         },
         "periods": period_labels_u,
         "tickers": tickers,
@@ -1016,6 +1166,8 @@ def generate_html_report(all_results: list, tickers: list, out_path: Path,
 
 def main():
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    enable_shorts = "--shorts" in sys.argv
+    use_stop = "--no-stop" not in sys.argv
 
     # Discover tickers from indicator CSVs
     csv_files = sorted(IND_DIR.glob("*_indicators.csv"))
@@ -1025,9 +1177,11 @@ def main():
 
     tickers = [f.name.replace("_indicators.csv", "") for f in csv_files]
     logger.info(f"Tickers: {tickers}")
+    logger.info(f"Shorting {'enabled' if enable_shorts else 'disabled (long-only)'}")
+    logger.info(f"Stop-loss {'enabled' if use_stop else f'disabled — relying on the {MAX_HOLD_DAYS}-day max hold only'}")
 
-    # Load all indicator data and compute signals
-    logger.info("Loading indicator CSVs and computing signals …")
+    # Load all indicator data and compute ratings/tiers/targets
+    logger.info("Loading indicator CSVs and computing ratings/targets …")
     ticker_dfs = {}
     for t in tickers:
         df = load_ticker(t)
@@ -1045,7 +1199,7 @@ def main():
         for t in tickers:
             if t not in ticker_dfs:
                 continue
-            r = run_single(t, ticker_dfs[t], label, start, end)
+            r = run_single(t, ticker_dfs[t], label, start, end, enable_shorts=enable_shorts, use_stop=use_stop)
             if r is None:
                 logger.debug(f"  {t}: no data in period, skipped")
                 continue
@@ -1054,7 +1208,7 @@ def main():
                         f"bh={r.bh_return_pct:+.1f}%  trades={r.n_trades}")
 
         # Multi-ticker backtest
-        r_multi = run_multi(ticker_dfs, label, start, end)
+        r_multi = run_multi(ticker_dfs, label, start, end, enable_shorts=enable_shorts, use_stop=use_stop)
         if r_multi:
             all_results.append(r_multi)
             logger.info(f"  MULTI: ${r_multi.end_bal:.2f}  ret={r_multi.return_pct:+.1f}%  "
@@ -1062,7 +1216,7 @@ def main():
 
     # Write outputs
     write_csv(all_results, OUT_DIR / "summary.csv")
-    generate_html_report(all_results, tickers, OUT_DIR / "report.html", INITIAL_BALANCE)
+    generate_html_report(all_results, tickers, OUT_DIR / "report.html", INITIAL_BALANCE, enable_shorts, use_stop)
     logger.info(f"\nDone. Results in {OUT_DIR}/")
     logger.info(f"  Open: {OUT_DIR}/report.html")
 
